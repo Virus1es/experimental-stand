@@ -13,6 +13,7 @@ from app.services.redis_cache_storage import RedisCacheStorage
 from app.services.http_prefetch_coordinator import HttpPrefetchCoordinator
 from app.services.http_prefetch_executor import HttpPrefetchExecutor
 from app.services.resource_path_mapper import PathMappedPredictor, ResourcePathMapper
+from app.services.frequency_predictor import FrequencyPredictor
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -61,10 +62,24 @@ async def lifespan(app: FastAPI):
                 split_index = int(len(trace) * 0.8)
                 train_trace = trace[:split_index]
                 
-                predictor = LogisticRegressionPredictor(
-                    history_size=3,
-                    random_state=42,
-                )
+                predictor_name = os.getenv(
+                    "PREFETCH_PREDICTOR", "logistic"
+                ).strip().lower()
+                
+                if predictor_name == "logistic":
+                    predictor = LogisticRegressionPredictor(
+                        history_size=3,
+                        random_state=42,
+                    )
+                elif predictor_name == "frequency":
+                    predictor = FrequencyPredictor(history_size=3)
+                else:
+                    raise ValueError(f"Unknown prefetch predictor: {predictor_name!r}")
+                
+                max_prefetch = int(os.getenv("PREFETCH_MAX_CANDIDATES", "3"))
+                if max_prefetch <= 0:
+                    raise ValueError("PREFETCH_MAX_CANDIDATES must be positive")
+                
                 predictor.fit(train_trace)
                 
                 mapper = ResourcePathMapper(
@@ -87,7 +102,7 @@ async def lifespan(app: FastAPI):
                     history_size=predictor.history_size,
                     initial_history=initial_history,
                     probability_threshold=0.2,
-                    max_prefetch=3,
+                    max_prefetch=max_prefetch,
                 )
                 
                 executor = HttpPrefetchExecutor(
@@ -98,6 +113,12 @@ async def lifespan(app: FastAPI):
                 )
                 
                 executor.start()
+                
+                print(
+                    f"Prefetch enabled: predictor={predictor_name}, "
+                    f"top_k={max_prefetch}",
+                    flush=True,
+                )
                 
                 app.state.prefetch_executor = executor
                 app.state.resource_mapper = mapper
