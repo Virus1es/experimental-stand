@@ -114,12 +114,18 @@ async def lifespan(app: FastAPI):
                 
                 executor.start()
                 
+                app.state.prefetch_config = {
+                    "predictor": predictor_name,
+                    "max_candidates": max_prefetch,
+                }
+                
                 print(
                     f"Prefetch enabled: predictor={predictor_name}, "
                     f"top_k={max_prefetch}",
                     flush=True,
                 )
                 
+                app.state.prefetch_config = None
                 app.state.prefetch_executor = executor
                 app.state.resource_mapper = mapper
             

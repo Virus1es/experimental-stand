@@ -25,4 +25,5 @@ async def wait_idle(request: Request) -> dict:
     return {
         "status": "idle",
         "prefetch_enabled": True,
+        "prefetch_config": request.app.state.prefetch_config,
     }

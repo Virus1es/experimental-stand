@@ -67,7 +67,8 @@ def main() -> None:
         
         mode_response.raise_for_status()
         
-        actual_ml = mode_response.json()["prefetch_enabled"]
+        mode_info = mode_response.json()
+        actual_ml = mode_info["prefetch_enabled"]
         
         if actual_ml != expected_ml:
             raise RuntimeError(
@@ -174,6 +175,7 @@ def main() -> None:
     
     summary = {
         "mode": args.mode,
+        "prefetch_config": mode_info["prefetch_config"],
         "sent_requests": sent_requests,
         "skipped_requests": skipped_requests,
         "hit_rate": (
