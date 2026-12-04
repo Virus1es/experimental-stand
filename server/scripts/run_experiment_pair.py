@@ -45,7 +45,7 @@ def run_compose(
         command.extend(["-f", "compose.local.yml"])
     
     subprocess.run(
-        [*COMPOSE, *args], 
+        [*command, *args], 
         cwd=PROJECT_DIR, 
         env=environment, 
         check=True
@@ -678,7 +678,7 @@ def execute_locust_continuous(
             *locust_args,
         ]
         
-        process_cwd = PROJECT_DIR
+        process_cwd = SERVER_DIR
     
     if fixed_count:
         print(
