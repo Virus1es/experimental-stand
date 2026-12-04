@@ -11,7 +11,8 @@ async def wait_idle(request: Request) -> dict:
     if executor is None:
         return {
             "status": "idle",
-            "prefetch_enabled": False
+            "prefetch_enabled": False,
+            "prefetch_config": None,
         }
     
     try:

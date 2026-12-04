@@ -34,7 +34,16 @@ def container_path(path: Path) -> str:
     
     return "/app/" + relative_path.as_posix()
 
-def run_compose(*args: str, environment: dict[str, str]) -> None:
+def run_compose(
+    *args: str, 
+    environment: dict[str, str],
+    local_compose: bool = False,
+) -> None:
+    command = [*COMPOSE]
+    
+    if local_compose:
+        command.extend(["-f", "compose.local.yml"])
+    
     subprocess.run(
         [*COMPOSE, *args], 
         cwd=PROJECT_DIR, 
@@ -42,7 +51,13 @@ def run_compose(*args: str, environment: dict[str, str]) -> None:
         check=True
     )
 
-def prepare_backend(mode: str) -> None:
+def prepare_backend(
+    mode: str, 
+    *, 
+    predictor: str = "logistic", 
+    max_candidates: int = 3,
+    local_compose: bool = False,
+) -> dict | None:
     """Создаёт чистое окружение для одного прогона"""
     
     environment = os.environ.copy()
@@ -51,8 +66,15 @@ def prepare_backend(mode: str) -> None:
         "true" if mode == "lru-ml" else "false"
     )
     environment["EXPERIMENT_CONTROL_ENABLED"] = "true"
+    environment["PREFETCH_PREDICTOR"] = predictor
+    environment["PREFETCH_MAX_CANDIDATES"] = str(max_candidates)
     
-    run_compose("stop", "backend", environment=environment)
+    run_compose(
+        "stop", 
+        "backend", 
+        environment=environment,
+        local_compose=local_compose
+    )
     
     run_compose(
         "exec",
@@ -62,22 +84,36 @@ def prepare_backend(mode: str) -> None:
         "-n",
         "0",
         "FLUSHDB",
-        environment=environment
+        environment=environment,
+        local_compose=local_compose
     )
+    
+    image_options = ("--no-build", "--pull", "never") if local_compose else ()
     
     run_compose(
         "up",
         "-d",
         "--no-deps",
         "--force-recreate",
+        *image_options,
         "backend",
         environment=environment,
+        local_compose=local_compose
     )
     
-    wait_until_ready(mode)
+    actual_config = wait_until_ready(
+        mode, 
+        predictor=predictor, 
+        max_candidates=max_candidates
+    )
     verify_backend_trace()
+    return actual_config
     
-def wait_until_ready(mode: str) -> None:
+def wait_until_ready(
+    mode: str, 
+    predictor: str = "logistic", 
+    max_candidates: int = 3
+) -> dict | None:
     """Ожидает готовности backend и проверяет режим"""
     
     expect_ml = mode == "lru-ml"
@@ -96,13 +132,23 @@ def wait_until_ready(mode: str) -> None:
                 response = client.post("/api/experiment/wait-idle")
                 response.raise_for_status()
                 
-                actual_ml = response.json()["prefetch_enabled"]
+                mode_info = response.json()
+                actual_ml = mode_info["prefetch_enabled"]
                 
                 if actual_ml != expect_ml:
                     raise RuntimeError(
                         f"Expected ML = {expect_ml}",
                         f"got ML = {actual_ml}",
                     )
+                
+                expected_config = (
+                    {"predictor": predictor, "max_candidates": max_candidates}
+                    if expect_ml else None
+                )
+                actual_config = mode_info["prefetch_config"]
+                
+                if actual_config != expected_config:
+                    raise RuntimeError(f"Prefetch config mismatch: expected {expected_config!r}, got {actual_config!r}")
                 
                 stats_response = client.get("/api/resources/stats")
                 stats_response.raise_for_status()
@@ -119,7 +165,7 @@ def wait_until_ready(mode: str) -> None:
                 ):
                     raise RuntimeError("Cache counters are not zero")
                 
-                return
+                return actual_config
             
             except httpx.HTTPError:
                 time.sleep(0.5)
@@ -1039,6 +1085,24 @@ def main() -> None:
         help="Maximum duration of each phase in seconds"
     )
     
+    parser.add_argument(
+        "--prefetch-predictor",
+        choices=("logistic", "frequency"),
+        default="logistic",
+    )
+    
+    parser.add_argument(
+        "--prefetch-max-candidates",
+        type=int,
+        default=3
+    )
+    
+    parser.add_argument(
+        "--local-compose",
+        action="store_true",
+        help="Use compose.local.yml and reuse the local backend image"
+    )
+    
     config_args, _ = parser.parse_known_args()
     
     config_path = None
@@ -1069,6 +1133,9 @@ def main() -> None:
             "measurement_requests",
             "phase_timeout",
             "locust_runtime",
+            "prefetch_predictor",
+            "prefetch_max_candidates",
+            "local_compose"
         }
         
         unknown_keys = set(config) - allowed_keys
@@ -1082,6 +1149,15 @@ def main() -> None:
         parser.set_defaults(**config)
     
     args = parser.parse_args()
+    
+    if args.local_compose and not (PROJECT_DIR / "compose.local.yml").is_file():
+        parser.error("compose.local.yml must exist in the repository root")
+    
+    if args.prefetch_predictor not in ("logistic", "frequency"):
+        parser.error("prefetch_predictor must be logistic or frequency")
+        
+    if type(args.prefetch_max_candidates) is not int or args.prefetch_max_candidates <= 0:
+        parser.error("prefetch_max_candidates must be positive integer")
     
     if args.locust_runtime == "docker":
         if not (args.workload == "locust" and args.continuous):
@@ -1213,7 +1289,12 @@ def main() -> None:
             for mode in order:
                 print(f"=== Preparing {mode} ===", flush=True)
 
-                prepare_backend(mode)
+                actual_config = prepare_backend(
+                    mode,
+                    predictor=args.prefetch_predictor,
+                    max_candidates=args.prefetch_max_candidates,
+                    local_compose=args.local_compose,
+                )
                 
                 docker_images = collect_docker_images()
                 
@@ -1245,6 +1326,7 @@ def main() -> None:
                     )
                 
                 result["docker_images"] = docker_images
+                result["prefetch_config"] = actual_config
                 
                 pair["runs"].append(result)
             

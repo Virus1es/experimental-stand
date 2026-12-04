@@ -38,6 +38,8 @@ async def lifespan(app: FastAPI):
                 )
             )
             
+            
+            app.state.prefetch_config = None
             app.state.prefetch_executor = None
             app.state.resource_mapper = None
             
@@ -125,7 +127,6 @@ async def lifespan(app: FastAPI):
                     flush=True,
                 )
                 
-                app.state.prefetch_config = None
                 app.state.prefetch_executor = executor
                 app.state.resource_mapper = mapper
             
