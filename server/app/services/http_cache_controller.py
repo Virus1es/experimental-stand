@@ -82,12 +82,6 @@ class HttpCacheController:
             if len(payload) <= self._capacity_bytes:
                 async with self._metadata_lock:
                     await self._store_resource(key, payload, prefetched=False)
-                    
-                    evicted = self._lru.put_with_evictions(key, str(len(payload)))
-                    
-                    for evicted_key in evicted:
-                        await self._redis.delete(evicted_key)
-                        self._prefetch_unused.discard(evicted_key)
             
             return result
         
