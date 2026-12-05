@@ -4,6 +4,8 @@ import httpx
 
 from app.services.cache_storage import AsyncCacheStorage
 from app.strategies.lru import LRUStrategy
+from app.services.reuse_estimator import ReuseEstimator
+from app.strategies.reuse_eviction import ReuseAwareLRUStrategy
 
 class HttpCacheController:
     def __init__(
@@ -12,6 +14,8 @@ class HttpCacheController:
         origin_client: httpx.AsyncClient,
         capacity_bytes: int,
         origin_url: str,
+        *,
+        reuse_estimator: ReuseEstimator | None = None,
     ) -> None:
         if capacity_bytes <= 0:
             raise ValueError("Cache capacity must be positive")
@@ -21,7 +25,15 @@ class HttpCacheController:
         self._origin_url = origin_url
         
         self._capacity_bytes = capacity_bytes
-        self._lru = LRUStrategy(capacity=capacity_bytes, size_of=int)
+        self._lru: LRUStrategy
+        if reuse_estimator is None:
+            self._lru = LRUStrategy(capacity=capacity_bytes, size_of=int)
+        else:
+            self._lru = ReuseAwareLRUStrategy(
+                capacity=capacity_bytes,
+                estimator=reuse_estimator,
+                size_of=int,
+            )
         
         self._metadata_lock = asyncio.Lock()
         self._key_locks: dict[str, asyncio.Lock] = {}
@@ -69,7 +81,7 @@ class HttpCacheController:
             
             if len(payload) <= self._capacity_bytes:
                 async with self._metadata_lock:
-                    await self._redis.set(key, payload)
+                    await self._store_resource(key, payload, prefetched=False)
                     
                     evicted = self._lru.put_with_evictions(key, str(len(payload)))
                     
@@ -108,15 +120,23 @@ class HttpCacheController:
                 return False
             
             async with self._metadata_lock:
-                await self._redis.set(key, payload)
-                
-                evicted = self._lru.put_with_evictions(key, str(len(payload)))
-                
-                for evicted_key in evicted:
-                    await self._redis.delete(evicted_key)
-                    self._prefetch_unused.discard(evicted_key)
-                
-                self._prefetch_unused.add(key)
-            
+                await self._store_resource(key, payload, prefetched=True)
+
             return True
-                        
+    
+    async def _store_resource(self, key: str, payload: bytes, *, prefetched: bool) -> None:
+        """Сохраняет ответ и удаляет вытесненные записи под блокировкой метаданных"""
+        await self._redis.set(key, payload)
+        
+        size = str(len(payload))
+        if isinstance(self._lru, ReuseAwareLRUStrategy):
+            evicted = self._lru.put_with_evictions(key, size, prefetched=prefetched)
+        else:
+            evicted = self._lru.put_with_evictions(key, size)
+        
+        for evicted_key in evicted:
+            await self._redis.delete(evicted_key)
+            self._prefetch_unused.discard(evicted_key)
+        
+        if prefetched:
+            self._prefetch_unused.add(key)       

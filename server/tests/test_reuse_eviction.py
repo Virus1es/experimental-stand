@@ -4,6 +4,7 @@ from app.services.reuse_estimator import ReuseEstimator, ReuseObservation
 from app.strategies.reuse_eviction import (
     EvictionCandidate,
     select_eviction_candidate,
+    ReuseAwareLRUStrategy
 )
 from app.models.access import ResourseAccess
 from app.services.reuse_observations import CacheInsertion, build_reuse_observations
@@ -66,3 +67,42 @@ def test_reuse_labels_use_only_complete_windows_after_insertion():
         ReuseObservation(prefetched=False, reused=False),
         ReuseObservation(prefetched=True, reused=True),
     ]
+    
+def test_reuse_strategy_evicts_lower_score_resident():
+    estimator = ReuseEstimator().fit([
+        ReuseObservation(prefetched=False, reused=True),
+        ReuseObservation(prefetched=True, reused=False),
+    ])
+    cache = ReuseAwareLRUStrategy(capacity=2, estimator=estimator)
+
+    cache.put("A", "A")
+    cache.put_with_evictions("B", "B", prefetched=True)
+    evicted = cache.put_with_evictions("C", "C")
+
+    assert evicted == ["B"]
+    assert cache.contains("A")
+    assert cache.contains("C")
+    assert not cache.contains("B")
+    assert len(cache) == 2
+
+def test_reuse_strategy_evicts_multiple_objects_under_byte_budget():
+    estimator = ReuseEstimator().fit([
+        ReuseObservation(prefetched=False, reused=True),
+        ReuseObservation(prefetched=True, reused=False),
+    ])
+    cache = ReuseAwareLRUStrategy(
+        capacity=10,
+        estimator=estimator,
+        size_of=int,
+    )
+
+    cache.put("A", "4")
+    cache.put_with_evictions("B", "3", prefetched=True)
+    cache.put_with_evictions("C", "3", prefetched=True)
+
+    evicted = cache.put_with_evictions("D", "6")
+
+    assert evicted == ["B", "C"]
+    assert cache.contains("A")
+    assert cache.contains("D")
+    assert cache.used_capacity == 10

@@ -51,7 +51,7 @@ class PrefetchService:
             
             value = self._fetch_resource(resource_id)
             
-            self._cache.put(
+            self._cache.put_prefetched(
                 key=resource_id,
                 value=value,
             )
