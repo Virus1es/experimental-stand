@@ -54,6 +54,9 @@ def test_http_cache_miss_then_hit():
 
             first = await controller.get_resource(42)
             second = await controller.get_resource(42)
+            
+            assert controller.origin_demand_bytes == len(redis.data["resource:42"])
+            assert controller.origin_prefetch_bytes == 0
 
             assert first == second
 
@@ -290,6 +293,9 @@ def test_concurrent_prefetch_loads_resource_once():
                     for _ in range(5)
                 )
             )
+            
+            assert controller.origin_demand_bytes == 0
+            assert controller.origin_prefetch_bytes == len(redis.data["resource:42"])
 
             # Только одна предзагрузка должна
             # действительно сохранить объект.

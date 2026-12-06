@@ -41,6 +41,8 @@ class HttpCacheController:
         self.hits = 0
         self.misses = 0
         self.origin_requests = 0
+        self.origin_demand_bytes = 0
+        self.origin_prefetch_bytes = 0
         
         self.prefetch_requests = 0
         self.prefetch_hits = 0
@@ -77,6 +79,7 @@ class HttpCacheController:
             response.raise_for_status()
             
             payload = response.content
+            self.origin_demand_bytes += len(payload)
             result = response.json()
             
             if len(payload) <= self._capacity_bytes:
@@ -109,6 +112,7 @@ class HttpCacheController:
             response.raise_for_status()
             
             payload = response.content
+            self.origin_demand_bytes += len(payload)
             
             if len(payload) > self._capacity_bytes:
                 return False

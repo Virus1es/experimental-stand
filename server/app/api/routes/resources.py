@@ -26,7 +26,10 @@ async def get_cache_stats(request: Request) -> dict[str, int]:
         "dropped_candidates": (
             executor.dropped_candidates
             if executor is not None else 0
-        )
+        ),
+        "origin_demand_bytes": controller.origin_demand_bytes,
+        "origin_prefetch_bytes": controller.origin_prefetch_bytes,
+        "origin_bytes": controller.origin_demand_bytes + controller.origin_prefetch_bytes,
     }
 
 @router.get("/{resource_id}")
