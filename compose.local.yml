@@ -1,9 +1,9 @@
 services:
   backend:
     volumes:
-      - ./server/app/main.py:/app/app/main.py:ro
-      - ./server/app/services/frequency_predictor.py:/app/app/services/frequency_predictor.py:ro
-      - ./server/app/api/routes/experiment.py:/app/app/api/routes/experiment.py:ro
+      - ./server/app:/app/app:ro
+      - ./server/data:/app/data:ro
+      - ./server/results/calibration:/app/results/calibration:ro
     
     environment:
       CACHE_POLICY: ${CACHE_POLICY:-lru}

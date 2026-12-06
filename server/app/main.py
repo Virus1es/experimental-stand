@@ -124,9 +124,6 @@ async def lifespan(app: FastAPI):
             if prefetch_enabled:
                 from app.services.predictor import LogisticRegressionPredictor
                 
-                split_index = int(len(trace) * 0.8)
-                train_trace = trace[:split_index]
-                
                 if predictor_name == "logistic":
                     predictor = LogisticRegressionPredictor(
                         history_size=3,
