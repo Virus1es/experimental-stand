@@ -162,7 +162,7 @@ def wait_until_ready(
                 
                 actual_policy = mode_info.get("cache_policy")
                 
-                if mode in CACHE_POLICY_MODES or actual_policy is not None and actual_policy != expected_policy:
+                if (mode in CACHE_POLICY_MODES or actual_policy is not None) and actual_policy != expected_policy:
                     raise RuntimeError(
                         f"Cache policy mismatch: expected {expected_policy!r}, "
                         f"got {actual_policy!r}"
