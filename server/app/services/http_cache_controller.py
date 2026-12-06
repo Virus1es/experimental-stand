@@ -112,7 +112,7 @@ class HttpCacheController:
             response.raise_for_status()
             
             payload = response.content
-            self.origin_demand_bytes += len(payload)
+            self.origin_prefetch_bytes += len(payload)
             
             if len(payload) > self._capacity_bytes:
                 return False
