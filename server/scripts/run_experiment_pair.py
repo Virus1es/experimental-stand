@@ -27,6 +27,15 @@ COMPOSE = [
 
 BASE_URL = "http://127.0.0.1:8000"
 
+CACHE_POLICY_MODES = ("lru-frequency", "reuse-aware-lru-frequency")
+
+RUN_MODES = {
+    "lru": ("lru", False),
+    "lru-ml": ("lru", True),
+    "lru-frequency": ("lru", True),
+    "reuse-aware-lru-frequency": ("reuse-aware-lru", True),
+}
+
 def container_path(path: Path) -> str:
     """Преобразует путь хоста в путь внутри контейнера Locust"""
     
@@ -57,14 +66,15 @@ def prepare_backend(
     predictor: str = "logistic", 
     max_candidates: int = 3,
     local_compose: bool = False,
-) -> dict | None:
+) -> dict:
     """Создаёт чистое окружение для одного прогона"""
     
     environment = os.environ.copy()
     
-    environment["PREFETCH_ENABLED"] = (
-        "true" if mode == "lru-ml" else "false"
-    )
+    cache_policy, prefetch_enabled = RUN_MODES[mode]
+    environment["CACHE_POLICY"] = cache_policy
+    environment["PREFETCH_ENABLED"] = "true" if prefetch_enabled else "false"
+    environment["PREFETCH_TRAIN_FRACTION"] = "0.64" if mode in CACHE_POLICY_MODES else "0.8"
     environment["EXPERIMENT_CONTROL_ENABLED"] = "true"
     environment["PREFETCH_PREDICTOR"] = predictor
     environment["PREFETCH_MAX_CANDIDATES"] = str(max_candidates)
@@ -113,10 +123,10 @@ def wait_until_ready(
     mode: str, 
     predictor: str = "logistic", 
     max_candidates: int = 3
-) -> dict | None:
+) -> dict:
     """Ожидает готовности backend и проверяет режим"""
     
-    expect_ml = mode == "lru-ml"
+    expected_policy, expect_ml = RUN_MODES[mode]
     deadline = time.monotonic() + 90
     
     with httpx.Client(
@@ -150,6 +160,14 @@ def wait_until_ready(
                 if actual_config != expected_config:
                     raise RuntimeError(f"Prefetch config mismatch: expected {expected_config!r}, got {actual_config!r}")
                 
+                actual_policy = mode_info.get("cache_policy")
+                
+                if mode in CACHE_POLICY_MODES or actual_policy is not None and actual_policy != expected_policy:
+                    raise RuntimeError(
+                        f"Cache policy mismatch: expected {expected_policy!r}, "
+                        f"got {actual_policy!r}"
+                    )
+                
                 stats_response = client.get("/api/resources/stats")
                 stats_response.raise_for_status()
                 
@@ -165,7 +183,10 @@ def wait_until_ready(
                 ):
                     raise RuntimeError("Cache counters are not zero")
                 
-                return actual_config
+                return {
+                    "prefetch_config": actual_config,
+                    "cache_policy": actual_policy,
+                }
             
             except httpx.HTTPError:
                 time.sleep(0.5)
@@ -564,7 +585,7 @@ def execute_locust_continuous(
 ) -> dict:
     """Проводит прогрев и измерение в одном процессе Locust."""
     
-    expected_ml = mode == "lru-ml"
+    _, expected_ml = RUN_MODES[mode]
     
     phase_path = output_dir / f"{mode}_phases.json"
     final_path = output_dir / f"{mode}_locust_final.json"
@@ -920,8 +941,7 @@ def execute_locust_continuous(
         "results": summary,
         "exit_code": process.returncode,
     }
-    
-    
+   
 def find_sets(value, path="manifest"):
     """Находит множества во сложенных структурах"""
     
@@ -1103,6 +1123,12 @@ def main() -> None:
         help="Use compose.local.yml and reuse the local backend image"
     )
     
+    parser.add_argument(
+        "--compare-cache-policies",
+        action="store_true",
+        help="Compare LRU and reuse-aware LRU with identical frequency prefetch"
+    )
+    
     config_args, _ = parser.parse_known_args()
     
     config_path = None
@@ -1135,7 +1161,8 @@ def main() -> None:
             "locust_runtime",
             "prefetch_predictor",
             "prefetch_max_candidates",
-            "local_compose"
+            "local_compose",
+            "compare_cache_policies",
         }
         
         unknown_keys = set(config) - allowed_keys
@@ -1195,8 +1222,21 @@ def main() -> None:
             parser.error("--measurement-requests must be positive")
     elif args.warmup_requests is not None or args.measurement_requests is not None:
         parser.error("--warmup-requests and --measurement-requests requires --fixed-count")
-        
-
+    
+    if args.compare_cache_policies:
+        if not args.local_compose:
+            parser.error("--compare-cache-policies requires --local-compose")
+        if not (args.workload == "locust" and args.continuous and args.fixed_count):
+            parser.error(
+                "--compare-cache-policies requires "
+                "--workload locust --continuous --fixed-count"
+            )
+        if args.prefetch_predictor != "frequency" or args.prefetch_max_candidates != 1:
+            parser.error(
+                "--compare-cache-policies requires "
+                "--prefetch-predictor frequency --prefetch-max-candidates 1"
+            )
+    
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     
     output_dir = SERVER_DIR / "results" / "pairs" / run_id
@@ -1267,11 +1307,18 @@ def main() -> None:
         
         manifest["environment"] = collect_environment_metadata()
         
+        baseline_mode, candidate_mode = (
+            CACHE_POLICY_MODES
+            if args.compare_cache_policies
+            else ("lru", "lru-ml")
+        )
+        
         for pair_index in range(1, args.repeats + 1):
-            if pair_index % 2 == 1:
-                order = ("lru", "lru-ml")
-            else:
-                order = ("lru-ml", "lru")
+            order = (
+                (baseline_mode, candidate_mode)
+                if pair_index % 2 == 1
+                else (candidate_mode, baseline_mode)
+            )
             
             pair_dir = output_dir / f"pair_{pair_index:02d}"
             pair_dir.mkdir()
@@ -1289,7 +1336,7 @@ def main() -> None:
             for mode in order:
                 print(f"=== Preparing {mode} ===", flush=True)
 
-                actual_config = prepare_backend(
+                actual_backend = prepare_backend(
                     mode,
                     predictor=args.prefetch_predictor,
                     max_candidates=args.prefetch_max_candidates,
@@ -1326,7 +1373,7 @@ def main() -> None:
                     )
                 
                 result["docker_images"] = docker_images
-                result["prefetch_config"] = actual_config
+                result.update(actual_backend)
                 
                 pair["runs"].append(result)
             
@@ -1335,8 +1382,8 @@ def main() -> None:
                 for run in pair["runs"]
             }
             
-            lru = by_mode["lru"]
-            ml = by_mode["lru-ml"]
+            lru = by_mode[baseline_mode]
+            ml = by_mode[candidate_mode]
             
             if args.workload == "locust" and args.continuous:
                 validation = compare_request_traces(
@@ -1353,6 +1400,9 @@ def main() -> None:
                     
                     for mismatch in validation["mismatches"]:
                         print(f"  - {mismatch}", flush=True)
+                    
+                    if args.compare_cache_policies:
+                        raise RuntimeError("Cache policy workloads did not match")
             
             lru_p95 = lru["latency_ms"]["p95"]
             ml_p95 = ml["latency_ms"]["p95"]
@@ -1366,7 +1416,9 @@ def main() -> None:
                 "ml_p95_ms": ml_p95,
                 "p95_reduction_pct": reduction_pct,
                 "hit_rate_change_pp": hit_rate_change_pp,
-                "origin_requests_delta": ml["metrics"]["origin_requests"] - lru["metrics"]["origin_requests"]
+                "origin_requests_delta": ml["metrics"]["origin_requests"] - lru["metrics"]["origin_requests"],
+                "baseline_mode": baseline_mode,
+                "candidate_mode": candidate_mode,
             }
             
             print(
