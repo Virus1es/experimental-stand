@@ -1,6 +1,10 @@
 import argparse
 import asyncio
 import httpx
+import json
+
+from dataclasses import asdict
+from pathlib import Path
 
 from app.services.frequency_predictor import FrequencyPredictor
 from app.services.http_cache_controller import HttpCacheController
@@ -105,6 +109,31 @@ async def calibrate(capacity_bytes: int) -> None:
             f"{label}: observations={len(group)}, reused={reused}, "
             f"estimated_probability={probability:.2%}"
         )
+    
+    artifact = {
+        "schema_version": 1,
+        "capacity_bytes": capacity_bytes,
+        "trace_sha256": TraceService.build_metadata(
+            trace[:calibration_end],
+            source="web_workload",
+            source_format="csv",
+        )["sha256"],
+        "predictor": "frequency",
+        "predictor_train_requests": len(train_trace),
+        "history_size": predictor.history_size,
+        "max_candidates": 1,
+        "probability_threshold": 0.2,
+        "reuse_horizon": horizon,
+        "observations": [asdict(item) for item in observations],
+    }
+    
+    output_path = Path(f"results/calibration/http_reuse_{capacity_bytes}.json")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(artifact, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Calibration saved to: {output_path}")
 
 def main() -> None:
     parser = argparse.ArgumentParser()

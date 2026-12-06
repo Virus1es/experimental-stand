@@ -4,3 +4,7 @@ services:
       - ./server/app/main.py:/app/app/main.py:ro
       - ./server/app/services/frequency_predictor.py:/app/app/services/frequency_predictor.py:ro
       - ./server/app/api/routes/experiment.py:/app/app/api/routes/experiment.py:ro
+    
+    environment:
+      CACHE_POLICY: ${CACHE_POLICY:-lru}
+      PREFETCH_TRAIN_FRACTION: ${PREFETCH_TRAIN_FRACTION:-0.8}

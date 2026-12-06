@@ -13,6 +13,7 @@ async def wait_idle(request: Request) -> dict:
             "status": "idle",
             "prefetch_enabled": False,
             "prefetch_config": None,
+            "cache_policy": request.app.state.cache_policy,
         }
     
     try:
@@ -27,4 +28,5 @@ async def wait_idle(request: Request) -> dict:
         "status": "idle",
         "prefetch_enabled": True,
         "prefetch_config": request.app.state.prefetch_config,
+        "cache_policy": request.app.state.cache_policy,
     }
