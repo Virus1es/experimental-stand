@@ -36,3 +36,4 @@ class CacheMetricsCollector:
         )
         origin_bytes.add_metric([policy, "demand"], controller.origin_demand_bytes)
         origin_bytes.add_metric([policy, "prefetch"], controller.origin_prefetch_bytes)
+        yield origin_bytes
