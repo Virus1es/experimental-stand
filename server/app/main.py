@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from redis.asyncio import Redis
 from fastapi import FastAPI
 from pathlib import Path
+from prometheus_fastapi_instrumentator import Instrumentator
 
 from app.api.routes.health import router as health_router
 from app.api.routes.resources import router as resources_router
@@ -222,3 +223,12 @@ async def root() -> dict[str, str]:
         "version": "0.1.0",
         "status": "running",
     }
+
+Instrumentator(
+    excluded_handlers=[
+        r"^/metrics$",
+        r"^/api/health$",
+        r"^/api/resources/stats$",
+        r"^/api/experiment/",
+    ],
+).instrument(app).expose(app, include_in_schema=False)
