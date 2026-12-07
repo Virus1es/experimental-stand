@@ -30,7 +30,7 @@ class CacheMetricsCollector:
         yield origin_requests
         
         origin_bytes = CounterMetricFamily(
-            "cache_origin_bytes",
+            "cachelab_origin_bytes",
             "Response bytes loaded from origin",
             labels=["policy", "source"],
         )

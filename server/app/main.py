@@ -197,6 +197,7 @@ async def lifespan(app: FastAPI):
             try:
                 yield
             finally:
+                REGISTRY.unregister(cache_metrics)
                 if executor is not None:
                     await executor.stop()
     
