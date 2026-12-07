@@ -7,6 +7,7 @@ from redis.asyncio import Redis
 from fastapi import FastAPI
 from pathlib import Path
 from prometheus_fastapi_instrumentator import Instrumentator
+from prometheus_client import REGISTRY
 
 from app.api.routes.health import router as health_router
 from app.api.routes.resources import router as resources_router
@@ -19,6 +20,7 @@ from app.services.resource_path_mapper import PathMappedPredictor, ResourcePathM
 from app.services.frequency_predictor import FrequencyPredictor
 from app.services.reuse_estimator import ReuseEstimator, ReuseObservation
 from app.services.trace_service import TraceService
+from app.monitoring import CacheMetricsCollector
 
 def load_reuse_estimator(path: Path, expected: dict) -> ReuseEstimator:
     artifact = json.loads(path.read_text(encoding="utf-8"))
@@ -186,11 +188,18 @@ async def lifespan(app: FastAPI):
                 app.state.prefetch_executor = executor
                 app.state.resource_mapper = mapper
             
+            cache_metrics = CacheMetricsCollector(
+                app.state.cache_controller,
+                cache_policy,
+            )
+            REGISTRY.register(cache_metrics)
+            
             try:
                 yield
             finally:
                 if executor is not None:
                     await executor.stop()
+    
     finally:
         await redis_client.aclose()
     
