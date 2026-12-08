@@ -5,13 +5,10 @@ import sys
 from pathlib import Path
 
 from app.services.trace_service import TraceService
-from scripts.experiment_metadata import file_sha256
+from scripts.experiment_metadata import DEFAULT_TRACE_PATH, file_sha256
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 PROJECT_DIR = SERVER_DIR.parent
-
-TRACE_PATH = SERVER_DIR / "data/traces/web_workload.csv"
-METADATA_PATH = SERVER_DIR / "data/traces/web_workload.metadata.json"
 
 COMPOSE = [
     "docker",
@@ -20,10 +17,13 @@ COMPOSE = [
     "compose.experiment.yml"
 ]
 
-def ensure_experiment_services() -> None:
+def ensure_experiment_services(trace_path: Path = DEFAULT_TRACE_PATH) -> None:
     """Подготавливает трассу и базовые сервисы эксперимента"""
     
-    if not TRACE_PATH.is_file():
+    if not trace_path.is_file():
+        if trace_path != DEFAULT_TRACE_PATH:
+            raise RuntimeError(f"Trace CSV is missing: {trace_path}")
+        
         print("Wrokload trace is missing. Generating...", flush=True)
         
         subprocess.run(
@@ -31,18 +31,19 @@ def ensure_experiment_services() -> None:
             cwd=SERVER_DIR,
             check=True,
         )
+    metadata_path = trace_path.with_suffix(".metadata.json")
     
-    if not METADATA_PATH.is_file():
+    if not metadata_path.is_file():
         raise RuntimeError(
-            f"Trace metadata is missing: {METADATA_PATH}. "
+            f"Trace metadata is missing: {metadata_path}. "
             "Restore the metadata without overwriting the CSV."
         )
     
     metadata = json.loads(
-        METADATA_PATH.read_text(encoding="utf-8")
+        metadata_path.read_text(encoding="utf-8")
     )
     
-    trace = TraceService.load_csv(TRACE_PATH)
+    trace = TraceService.load_csv(trace_path)
     
     actual_metadata = TraceService.build_metadata(
         trace,
@@ -72,15 +73,15 @@ def ensure_experiment_services() -> None:
         check=True,
     )
 
-def verify_backend_trace() -> None:
+def verify_backend_trace(trace_path: Path = DEFAULT_TRACE_PATH) -> None:
     """Проверяет совпадение CSV на хосте и внутри Backend"""
     
-    expected_sha256 = file_sha256(TRACE_PATH)
+    expected_sha256 = file_sha256(trace_path)
     
     command = (
         "from pathlib import Path; "
-        "import hashlib; "
-        "p = Path('/app/data/traces/web_workload.csv'); "
+        "import hashlib, os; "
+        "p = Path('/app') / os.environ['PREFETCH_TRAIN_TRACE']; "
         "print(hashlib.sha256(p.read_bytes()).hexdigest())"
     )
     
@@ -108,7 +109,7 @@ def verify_backend_trace() -> None:
     if actual_sha256 != expected_sha256:
         raise RuntimeError(
             "Backend trace differs from the local trace. "
-            "The backend image may need rebuilding."
+            f"Check PREFETCH_TRAIN_TRACE and the container files for {trace_path.name}"
         )
     
     print("Backend trace SHA256: MATCHED", flush=True)

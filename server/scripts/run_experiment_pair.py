@@ -12,7 +12,12 @@ from pathlib import Path
 from statistics import mean
 from datetime import timezone
 
-from scripts.experiment_metadata import collect_environment_metadata, collect_docker_images
+from scripts.experiment_metadata import (
+    DEFAULT_TRACE_PATH,
+    collect_environment_metadata, 
+    collect_docker_images,
+    file_sha256,
+)
 from scripts.experiment_setup import ensure_experiment_services, verify_backend_trace
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
@@ -66,6 +71,7 @@ def prepare_backend(
     predictor: str = "logistic", 
     max_candidates: int = 3,
     local_compose: bool = False,
+    source_trace: Path = DEFAULT_TRACE_PATH,
 ) -> dict:
     """Создаёт чистое окружение для одного прогона"""
     
@@ -78,6 +84,7 @@ def prepare_backend(
     environment["EXPERIMENT_CONTROL_ENABLED"] = "true"
     environment["PREFETCH_PREDICTOR"] = predictor
     environment["PREFETCH_MAX_CANDIDATES"] = str(max_candidates)
+    environment["PREFETCH_TRAIN_TRACE"] = source_trace.relative_to(SERVER_DIR).as_posix()
     
     run_compose(
         "stop", 
@@ -116,7 +123,7 @@ def prepare_backend(
         predictor=predictor, 
         max_candidates=max_candidates
     )
-    verify_backend_trace()
+    verify_backend_trace(source_trace)
     return actual_config
     
 def wait_until_ready(
@@ -582,6 +589,7 @@ def execute_locust_continuous(
     measurement_requests: int | None = None,
     phase_timeout: int = 120,
     locust_runtime: str = "host",
+    source_trace: Path = DEFAULT_TRACE_PATH,
 ) -> dict:
     """Проводит прогрев и измерение в одном процессе Locust."""
     
@@ -597,6 +605,7 @@ def execute_locust_continuous(
     environment = os.environ.copy()
     
     environment.update({
+        "PREFETCH_TRAIN_TRACE": source_trace.relative_to(SERVER_DIR).as_posix(),
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
         "CACHELAB_CONTINUOUS": "true",
@@ -657,6 +666,7 @@ def execute_locust_continuous(
     
     if locust_runtime == "docker":
         container_env_names = (
+            "PREFETCH_TRAIN_TRACE",
             "CACHELAB_CONTINUOUS",
             "CACHELAB_USERS",
             "CACHELAB_WARMUP_SECONDS",
@@ -765,6 +775,10 @@ def execute_locust_continuous(
     if not trace_path.is_file():
         raise RuntimeError(f"Request trace not found: {trace_path}")
     
+    request_trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    if request_trace["source_trace_file_sha256"] != file_sha256(source_trace):
+        raise RuntimeError("Locust trace differs from the selected CSV")
+    print("Locust trace SHA256: MATCHED", flush=True)
     
     warmup_stats = phases["warmup_stats"]
     measurement_stats = phases["measurement_stats"]
@@ -850,8 +864,6 @@ def execute_locust_continuous(
                 f"expected={expected_measurement}, "
                 f"actual={request_count}"
             )
-        
-        request_trace = json.loads(trace_path.read_text(encoding="utf-8"))
         
         for phase_name, expected_per_user in (
             ("warmup", warmup_requests),
@@ -1024,6 +1036,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     
     parser.add_argument(
+        "--trace",
+        help="Path to a workload CSV in server/data/traces (relative to server)",
+    )
+    
+    parser.add_argument(
         "--config",
         type=Path,
         default=None,
@@ -1148,6 +1165,7 @@ def main() -> None:
             parser.error("Experiment configuration nust be a JSON object")
         
         allowed_keys = {
+            "trace",
             "repeats",
             "workload",
             "users",
@@ -1176,6 +1194,17 @@ def main() -> None:
         parser.set_defaults(**config)
     
     args = parser.parse_args()
+    
+    source_trace = DEFAULT_TRACE_PATH
+    if args.trace is not None:
+        if not (args.local_compose and args.workload == "locust" and args.continuous):
+            parser.error("--trace requires --local-compose --workload locust --continuous")
+        source_trace = (SERVER_DIR / args.trace).resolve()
+        if (
+            not source_trace.is_relative_to(SERVER_DIR / "data" / "traces")
+            or source_trace.suffix.lower() != ".csv"
+        ):
+            parser.error("--trace must point to a CSV within server/data/traces")
     
     if args.local_compose and not (PROJECT_DIR / "compose.local.yml").is_file():
         parser.error("compose.local.yml must exist in the repository root")
@@ -1303,9 +1332,9 @@ def main() -> None:
     }
     
     try:
-        ensure_experiment_services()
+        ensure_experiment_services(source_trace)
         
-        manifest["environment"] = collect_environment_metadata()
+        manifest["environment"] = collect_environment_metadata(source_trace)
         
         baseline_mode, candidate_mode = (
             CACHE_POLICY_MODES
@@ -1341,6 +1370,7 @@ def main() -> None:
                     predictor=args.prefetch_predictor,
                     max_candidates=args.prefetch_max_candidates,
                     local_compose=args.local_compose,
+                    source_trace=source_trace,
                 )
                 
                 docker_images = collect_docker_images()
@@ -1357,6 +1387,7 @@ def main() -> None:
                         measurement_requests=args.measurement_requests,
                         phase_timeout=args.phase_timeout,
                         locust_runtime=args.locust_runtime,
+                        source_trace=source_trace,
                     )
                 elif args.workload == "locust":
                     result = execute_locust_workload(

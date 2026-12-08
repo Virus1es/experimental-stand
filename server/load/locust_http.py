@@ -19,7 +19,11 @@ from load.fixed_workload import FixedWorkloadPlan, build_fixed_workload_plan
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 
-trace = TraceService.load_csv(str(SERVER_DIR / "data/traces/web_workload.csv"))
+source_trace_path = SERVER_DIR / os.getenv("PREFETCH_TRAIN_TRACE", "data/traces/web_workload.csv")
+
+trace = TraceService.load_csv(source_trace_path)
+
+source_trace_file_sha256 = hashlib.sha256(source_trace_path.read_bytes()).hexdigest()
 
 split_index = int(len(trace) * 0.8)
 
@@ -104,6 +108,7 @@ def collect_request_trace(user_count: int) -> dict:
         }
     
     return {
+        "source_trace_file_sha256": source_trace_file_sha256,
         "source_trace_length": len(resource_ids),
         "source_trace_sha256": resource_sha256(resource_ids),
         "user_count": user_count,
