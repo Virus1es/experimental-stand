@@ -1,6 +1,6 @@
 import httpx
 
-from fastapi import APIRouter, HTTPException, Path, Request
+from fastapi import APIRouter, HTTPException, Path, Request, Response
 
 from app.services.http_cache_controller import HttpCacheController
 from app.services.http_prefetch_executor import HttpPrefetchExecutor
@@ -33,11 +33,11 @@ async def get_cache_stats(request: Request) -> dict[str, int]:
     }
 
 @router.get("/{resource_id}")
-async def get_resource(request: Request, resource_id: int = Path(gt=0)) -> dict[str, int | str]:
+async def get_resource(request: Request, response: Response, resource_id: int = Path(gt=0)) -> dict[str, int | str]:
     controller: HttpCacheController = request.app.state.cache_controller
     
     try:
-        result = await controller.get_resource(resource_id)
+        result, outcome = await controller.get_resource_with_outcome(resource_id)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="Origin service unavailable") from exc
     
@@ -52,4 +52,5 @@ async def get_resource(request: Request, resource_id: int = Path(gt=0)) -> dict[
         else:
             executor.submit(resource_id)
     
+    response.headers["X-Cache-Outcome"] = outcome
     return result

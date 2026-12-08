@@ -2,6 +2,8 @@ import asyncio
 import json
 import httpx
 
+from typing import Literal
+
 from app.services.cache_storage import AsyncCacheStorage
 from app.strategies.lru import LRUStrategy
 from app.services.reuse_estimator import ReuseEstimator
@@ -51,6 +53,10 @@ class HttpCacheController:
         self._prefetch_unused: set[str] = set()
     
     async def get_resource(self, resource_id: int) -> dict:
+        result, _ = await self.get_resource_with_outcome(resource_id)
+        return result
+
+    async def get_resource_with_outcome(self, resource_id: int) -> tuple[dict, Literal["hit", "miss"]]:
         key = f"resource:{resource_id}"
         key_lock = self._key_locks.setdefault(key, asyncio.Lock())
         
@@ -67,7 +73,7 @@ class HttpCacheController:
                             self._prefetch_unused.remove(key)
                             self.prefetch_hits += 1
                         
-                        return json.loads(cached)
+                        return json.loads(cached), "hit"
                     
                     self._lru.remove(key)
                 
@@ -86,7 +92,7 @@ class HttpCacheController:
                 async with self._metadata_lock:
                     await self._store_resource(key, payload, prefetched=False)
             
-            return result
+            return result, "miss"
         
     async def prefetch_resource(self, resource_id: int) -> bool:
         key = f"resource:{resource_id}"

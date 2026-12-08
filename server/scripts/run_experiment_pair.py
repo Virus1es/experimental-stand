@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from statistics import mean
 from datetime import timezone
+from math import ceil
 
 from scripts.experiment_metadata import (
     DEFAULT_TRACE_PATH,
@@ -578,6 +579,36 @@ def execute_locust_workload(
             "exit_code": result.returncode,
         }
 
+def summarize_popularity_shift(observed: dict, metrics: dict) -> dict:
+    boundary = observed["shift_after_requests"]
+    request_by_period = { "before_shift": [], "after_shift": [] }
+    for observation in observed["observations"]:
+        period = (
+            "before_shift"
+            if observation["trace_request_number"] <= boundary
+            else "after_shift"
+        )
+        request_by_period[period].append(observation)
+    
+    summary = {"shift_after_requests": boundary}
+    for period, requests in request_by_period.items():
+        latencies = sorted(request["latency_ms"] for request in requests)
+        hits = sum(request["cache_outcome"] == "hit" for request in requests)
+        count = len(requests)
+        summary[period] = {
+            "requests": count,
+            "hits": hits,
+            "misses": count - hits,
+            "hit_rate": hits / count if count else None,
+            "p95_ms": latencies[ceil(0.95 * count) - 1] if count else None,
+        }
+    for outcome in ("hits", "misses"):
+        counted = summary["before_shift"][outcome] + summary["after_shift"][outcome]
+        if counted != metrics[outcome]:
+            raise RuntimeError(f"Popularity-shift {outcome} differ from backend counters")
+    
+    return summary
+
 def execute_locust_continuous(
     mode: str,
     output_dir: Path,
@@ -923,6 +954,11 @@ def execute_locust_continuous(
         "measurement_requests_per_user": measurement_requests if fixed_count else None,
         "phase_elapsed_seconds": phase_elapsed,
     }
+    
+    if "popularity_shift" in request_trace:
+        summary["popularity_shift"] = summarize_popularity_shift(
+            request_trace["popularity_shift"], metrics,
+        )
     
     summary_path.write_text(
         json.dumps(

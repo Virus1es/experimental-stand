@@ -5,18 +5,18 @@
     "name": "ad24wn5",
     "namespace": "default",
     "uid": "3b612deb-637a-43b8-abd7-fe810e3d7b44",
-    "resourceVersion": "1796757346340015",
-    "generation": 4,
+    "resourceVersion": "1796759889034009",
+    "generation": 6,
     "creationTimestamp": "2026-12-08T17:25:46Z",
     "labels": {
       "grafana.app/deprecatedInternalID": "150530735435776"
     },
     "annotations": {
       "grafana.app/createdBy": "user:dg6l8rcybkiyob",
-      "grafana.app/message": "change default times",
+      "grafana.app/message": "update",
       "grafana.app/saved-from-ui": "Grafana v13.2.0 (f681b1359f)",
       "grafana.app/updatedBy": "user:dg6l8rcybkiyob",
-      "grafana.app/updatedTimestamp": "2026-12-08T19:15:46Z"
+      "grafana.app/updatedTimestamp": "2026-12-08T19:58:09Z"
     }
   },
   "spec": {
@@ -396,8 +396,8 @@
             "spec": {
               "x": 0,
               "y": 0,
-              "width": 24,
-              "height": 8,
+              "width": 12,
+              "height": 9,
               "element": {
                 "kind": "ElementReference",
                 "name": "panel-1"
@@ -407,10 +407,10 @@
           {
             "kind": "GridLayoutItem",
             "spec": {
-              "x": 0,
-              "y": 8,
-              "width": 24,
-              "height": 8,
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 9,
               "element": {
                 "kind": "ElementReference",
                 "name": "panel-2"
@@ -421,7 +421,7 @@
             "kind": "GridLayoutItem",
             "spec": {
               "x": 0,
-              "y": 16,
+              "y": 9,
               "width": 24,
               "height": 8,
               "element": {
@@ -439,7 +439,7 @@
     "tags": [],
     "timeSettings": {
       "timezone": "browser",
-      "from": "now-30m",
+      "from": "now-5m",
       "to": "now",
       "autoRefresh": "5s",
       "autoRefreshIntervals": [
