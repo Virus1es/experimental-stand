@@ -438,7 +438,7 @@ def run_continuous_phases(environment: Environment) -> None:
         "http://127.0.0.1:8000",
     )
     
-    def pause_and_snapshot(client: httpx.Client) -> dict:
+    def pause_and_snapshot(client: httpx.Client, prefetch_phase: str) -> tuple[dict, dict | None]:
         traffic_allowed.clear()
         
         if not requests_idle.wait(timeout=30):
@@ -446,17 +446,19 @@ def run_continuous_phases(environment: Environment) -> None:
         
         response = client.post(
             "/api/experiment/wait-idle",
-            timeout=25
+            params={"prefetch_measurement": prefetch_phase},
+            timeout=25,
         )
         response.raise_for_status()
         
-        if response.json()["status"] != "idle":
+        idle = response.json()
+        if idle["status"] != "idle":
             raise RuntimeError("Backend did not become idle")
         
         response = client.get("/api/resources/stats")
         response.raise_for_status()
         
-        return response.json()
+        return response.json(), idle.get("prefetch_outcomes")
 
     try:
         with httpx.Client(
@@ -486,7 +488,7 @@ def run_continuous_phases(environment: Environment) -> None:
                 
                 gevent.sleep(warmup)
             
-            counters_before = pause_and_snapshot(client)
+            counters_before, _ = pause_and_snapshot(client, "start")
             warmup_stats = collect_locust_stats(environment)
             
             current_phase = "measurement"
@@ -517,7 +519,7 @@ def run_continuous_phases(environment: Environment) -> None:
                 
                 gevent.sleep(duration)
             
-            counters_after = pause_and_snapshot(client)
+            counters_after, prefetch_outcomes = pause_and_snapshot(client, "finish")
             measurement_stats = collect_locust_stats(environment)
             
             if warmup > 0 and warmup_stats["request_count"] == 0:
@@ -565,6 +567,9 @@ def run_continuous_phases(environment: Environment) -> None:
                 "measurement": measurement_elapsed_seconds,
             }
         }
+        
+        if prefetch_outcomes is not None:
+            result["prefetch_outcomes"] = prefetch_outcomes
         
         result_path.write_text(
             json.dumps(

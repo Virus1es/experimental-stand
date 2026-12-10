@@ -955,6 +955,15 @@ def execute_locust_continuous(
         "phase_elapsed_seconds": phase_elapsed,
     }
     
+    prefetch_outcomes = phases.get("prefetch_outcomes")
+    if prefetch_outcomes is not None:
+        if prefetch_outcomes["loaded"] > metrics["prefetch_requests"]:
+            raise RuntimeError("More prefetch inserts than origin prefetch requests")
+        prefetch_hits = prefetch_outcomes["used"] + prefetch_outcomes["hits_from_warmup"]
+        if prefetch_hits != metrics["prefetch_hits"]:
+            raise RuntimeError("Prefetch hits do not match the measurement outcomes")
+        summary["prefetch_outcomes"] = prefetch_outcomes
+    
     if "popularity_shift" in request_trace:
         summary["popularity_shift"] = summarize_popularity_shift(
             request_trace["popularity_shift"], metrics,

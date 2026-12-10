@@ -3,11 +3,19 @@ import json
 import httpx
 
 from typing import Literal
+from dataclasses import dataclass, field
 
 from app.services.cache_storage import AsyncCacheStorage
 from app.strategies.lru import LRUStrategy
 from app.services.reuse_estimator import ReuseEstimator
 from app.strategies.reuse_eviction import ReuseAwareLRUStrategy
+
+@dataclass
+class PrefetchMeasurement:
+    hits_at_start: int
+    loaded: int = 0
+    used: int = 0
+    pending: set[str] = field(default_factory=set)
 
 class HttpCacheController:
     def __init__(
@@ -51,6 +59,33 @@ class HttpCacheController:
         self.prefetch_skipped = 0
         
         self._prefetch_unused: set[str] = set()
+        self._prefetch_measurement: PrefetchMeasurement | None = None
+    
+    async def start_prefetch_measurement(self) -> None:
+        async with self._metadata_lock:
+            if self._prefetch_measurement is None:
+                self._prefetch_measurement = PrefetchMeasurement(self.prefetch_hits)
+    
+    async def finish_prefetch_measurement(self) -> dict[str, int | float | None] | None:
+        async with self._metadata_lock:
+            measurement = self._prefetch_measurement
+            if measurement is None:
+                return None
+            self._prefetch_measurement = None
+            pending = len(measurement.pending)
+            return {
+                "loaded": measurement.loaded,
+                "used": measurement.used,
+                "removed_unused": measurement.loaded - measurement.used - pending,
+                "pending_at_end": pending,
+                "hits_from_warmup": self.prefetch_hits - measurement.hits_at_start - measurement.used,
+                "used_fraction_by_end": measurement.used / measurement.loaded if measurement.loaded else None,
+            }
+    
+    def _discard_unused_prefetch(self, key: str) -> None:
+        self._prefetch_unused.discard(key)
+        if self._prefetch_measurement is not None:
+            self._prefetch_measurement.pending.discard(key) 
     
     async def get_resource(self, resource_id: int) -> dict:
         result, _ = await self.get_resource_with_outcome(resource_id)
@@ -70,12 +105,16 @@ class HttpCacheController:
                         self.hits += 1
                         
                         if key in self._prefetch_unused:
-                            self._prefetch_unused.remove(key)
                             self.prefetch_hits += 1
+                            measurement = self._prefetch_measurement
+                            if measurement is not None and key in measurement.pending:
+                                measurement.used += 1
+                            self._discard_unused_prefetch(key)
                         
                         return json.loads(cached), "hit"
                     
                     self._lru.remove(key)
+                    self._discard_unused_prefetch(key)
                 
                 self.misses += 1
             
@@ -108,7 +147,7 @@ class HttpCacheController:
                         self.prefetch_skipped += 1
                         return False
                     self._lru.remove(key)
-                    self._prefetch_unused.discard(key)
+                    self._discard_unused_prefetch(key)
             
             self.origin_requests += 1
             self.prefetch_requests += 1
@@ -139,8 +178,14 @@ class HttpCacheController:
             evicted = self._lru.put_with_evictions(key, size)
         
         for evicted_key in evicted:
-            await self._redis.delete(evicted_key)
-            self._prefetch_unused.discard(evicted_key)
+            self._discard_unused_prefetch(evicted_key)
         
         if prefetched:
-            self._prefetch_unused.add(key)       
+            self._prefetch_unused.add(key)
+            measurement = self._prefetch_measurement
+            if measurement is not None:
+                measurement.loaded += 1
+                measurement.pending.add(key)
+        
+        for evicted_key in evicted:
+            await self._redis.delete(evicted_key)       
