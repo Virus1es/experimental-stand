@@ -6,9 +6,10 @@ from contextlib import asynccontextmanager
 from redis.asyncio import Redis
 from fastapi import FastAPI
 from pathlib import Path
-from prometheus_fastapi_instrumentator import Instrumentator
+from prometheus_fastapi_instrumentator import Instrumentator, metrics
 from prometheus_client import REGISTRY
 
+from app.monitoring import CacheMetricsCollector, resource_request_duration
 from app.api.routes.health import router as health_router
 from app.api.routes.resources import router as resources_router
 from app.api.routes.experiment import router as experiment_router
@@ -241,4 +242,7 @@ Instrumentator(
         r"^/api/resources/stats$",
         r"^/api/experiment/",
     ],
+).add(
+    metrics.default(),
+    resource_request_duration(),
 ).instrument(app).expose(app, include_in_schema=False)
