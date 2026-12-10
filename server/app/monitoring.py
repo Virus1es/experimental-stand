@@ -52,7 +52,7 @@ def resource_request_duration() -> Callable[[Info], None]:
     )
     
     def observe(info: Info) -> None:
-        if info.method == "GET" and info.modified_handler == "api/resources/{resource_id}":
+        if info.method == "GET" and info.modified_handler == "/api/resources/{resource_id}":
             policy = info.request.app.state.cache_policy
             duration.labels(policy=policy).observe(info.modified_duration)
     
