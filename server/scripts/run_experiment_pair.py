@@ -998,7 +998,53 @@ def execute_locust_continuous(
         "results": summary,
         "exit_code": process.returncode,
     }
-   
+
+def compact_continuous_manifest(manifest: dict, output_dir: Path) -> None:
+    """Убирает дубликаты из манифеста, сохраняя полные итоги прогона"""
+    run_file_fields = (
+        "log",
+        "summary_json",
+        "phase_result_json",
+        "final_stats_json",
+        "request_trace_json",
+    )
+    detail_fields = (
+        "mode",
+        "workload",
+        "execution",
+        "users",
+        "warmup_seconds",
+        "duration_seconds",
+        "warmup_requests_per_user",
+        "measurement_requests_per_user",
+        "termination",
+        "warmup_stats",
+        "counters_at_measurement_start",
+        "counters_at_measurement_end",
+        "phase_result_json",
+        "final_stats_json",
+        "request_trace_json",
+    )
+    base = output_dir.resolve()
+    manifest["relative_artifact_paths_base"] = "manifest_directory"
+    
+    for pair in manifest["pairs"]:
+        validation = pair.get("workload_validation", {})
+        validation.pop("lru_trace", None)
+        validation.pop("ml_trace", None)
+        
+        for run in pair["runs"]:
+            if Path(run["summary_json"]).is_file():
+                for field in detail_fields:
+                    run["results"].pop(field, None)
+            
+            for field in run_file_fields:
+                if field not in run:
+                    continue
+                artifact = Path(run[field])
+                if artifact.is_relative_to(base):
+                    run[field] = artifact.relative_to(base).as_posix()
+
 def find_sets(value, path="manifest"):
     """Находит множества во сложенных структурах"""
     
@@ -1557,6 +1603,9 @@ def main() -> None:
         manifest["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
         
         manifest_path = output_dir / "manifest.json"
+        
+        if args.workload == "locust" and args.continuous:
+            compact_continuous_manifest(manifest, output_dir)
         
         find_sets(manifest)
         
