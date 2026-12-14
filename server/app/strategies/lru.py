@@ -60,11 +60,15 @@ class LRUStrategy(CacheStrategy):
         evicted: list[str] = []
         
         while self._used_capacity > self.capacity:
-            old_key, old_value = self._cache.popitem(last=False)
+            old_key = self._select_eviction_key(key)
+            old_value = self._cache.pop(old_key)
             self._used_capacity -= self._size_of(old_value)
             evicted.append(old_key)
         
         return evicted
+
+    def _select_eviction_key(self, incoming_key: str) -> str:
+        return next(iter(self._cache))
 
     def remove(self, key: str) -> None:
         value = self._cache.pop(key, None)

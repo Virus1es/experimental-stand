@@ -19,7 +19,11 @@ from load.fixed_workload import FixedWorkloadPlan, build_fixed_workload_plan
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 
-trace = TraceService.load_csv(str(SERVER_DIR / "data/traces/web_workload.csv"))
+source_trace_path = SERVER_DIR / os.getenv("PREFETCH_TRAIN_TRACE", "data/traces/web_workload.csv")
+
+trace = TraceService.load_csv(source_trace_path)
+
+source_trace_file_sha256 = hashlib.sha256(source_trace_path.read_bytes()).hexdigest()
 
 split_index = int(len(trace) * 0.8)
 
@@ -36,11 +40,27 @@ known_paths = {
     for access in train_trace
 }
 
-resource_ids = [
-    mapper.id_for(access.resource_id)
-    for access in test_trace
+indexed_requests = [
+    (number, mapper.id_for(access.resource_id))
+    for number, access in enumerate(test_trace, start=split_index + 1)
     if access.resource_id in known_paths
 ]
+
+resource_ids = [resource_id for _, resource_id in indexed_requests]
+
+shift_after_requests = None
+metadata_path = source_trace_path.with_suffix(".metadata.json")
+if os.getenv("CACHELAB_FIXED_COUNT") == "true" and metadata_path.is_file():
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    parameters = metadata.get("parameters") or {}
+    shift_after_requests = parameters.get("shift_after_requests")
+    if shift_after_requests is not None and (
+        type(shift_after_requests) is not int or
+        not split_index < shift_after_requests < len(trace)
+    ):
+        raise ValueError("shift_after_requests must be inside the test trace")
+
+measurement_observations: list[dict] = []
 
 if not resource_ids:
     raise RuntimeError("No valid workload resources")
@@ -103,12 +123,21 @@ def collect_request_trace(user_count: int) -> dict:
             "users": users,
         }
     
-    return {
+    result = {
+        "source_trace_file_sha256": source_trace_file_sha256,
         "source_trace_length": len(resource_ids),
         "source_trace_sha256": resource_sha256(resource_ids),
         "user_count": user_count,
         "phases": phases,
     }
+    
+    if shift_after_requests is not None:
+        result["popularity_shift"] = {
+            "shift_after_requests": shift_after_requests,
+            "observations": measurement_observations,
+        }
+        
+    return result
 
 def resources_for_user(user_index: int, user_count: int) -> list[int]:
     """Возращает фиксированную часть тестовой трассы"""
@@ -218,7 +247,7 @@ class CacheLabUser(HttpUser):
         
         self.resource_iterator = requests_cycle
         
-        user_count = int(os.environ["CACHELAB_USERS"])
+        self.user_count = int(os.environ["CACHELAB_USERS"])
                 
         self.user_index = next(user_ids)
         
@@ -226,7 +255,7 @@ class CacheLabUser(HttpUser):
             self.fixed_plan = build_fixed_workload_plan(
                 resource_ids=resource_ids,
                 user_index=self.user_index,
-                user_count=user_count,
+                user_count=self.user_count,
                 warmup_requests=int(os.environ["CACHELAB_WARMUP_REQUESTS"]),
                 measurement_requests=int(os.environ["CACHELAB_MEASUREMENT_REQUESTS"]),
             )
@@ -234,7 +263,7 @@ class CacheLabUser(HttpUser):
         
         user_resources = resources_for_user(
             user_index=self.user_index,
-            user_count=user_count
+            user_count=self.user_count
         )
         
         self.resource_iterator = cycle(user_resources)
@@ -260,14 +289,16 @@ class CacheLabUser(HttpUser):
         finally:
             end_request()
     
-    def send_resource_request(self, resource_id: int) -> None:
+    def send_resource_request(self, resource_id: int, trace_request_number: int | None = None) -> None:
         """Отправляет HTTP-запрос и проверяет ответ"""
         
+        started = time.perf_counter()        
         with self.client.get(
             f"/api/resources/{resource_id}",
             name="/api/resources/{id}",
             catch_response=True,
         ) as response:
+            latency_ms = (time.perf_counter() - started) * 1_000
             if response.status_code != 200:
                 response.failure(f"HTTP {response.status_code}")
                 return
@@ -276,6 +307,18 @@ class CacheLabUser(HttpUser):
             
             if result.get("resource_id") != resource_id:
                 response.failure("Incorrect resource returned")
+                return
+            
+            if trace_request_number is not None:
+                outcome = response.headers.get("X-Cache-Outcome")
+                if outcome not in ("hit", "miss"):
+                    response.failure("Missing or invalid X-Cache-Outcome")
+                    return
+                measurement_observations.append({
+                    "trace_request_number": trace_request_number,
+                    "cache_outcome": outcome,
+                    "latency_ms": latency_ms,
+                })
     
     def run_fixed_request(self) -> None:
         """Выполняет следующий запрос фиксированного плана"""
@@ -314,7 +357,16 @@ class CacheLabUser(HttpUser):
             
             record_request(self.user_index, resource_id)
             
-            self.send_resource_request(resource_id)
+            trace_request_number = None
+            
+            if phase == "measurement" and shift_after_requests is not None:
+                workload_index = (
+                    self.user_index
+                    + (len(self.fixed_plan.warmup) + position) * self.user_count
+                )
+                trace_request_number, _ = indexed_requests[workload_index]
+            
+            self.send_resource_request(resource_id, trace_request_number) 
         finally:
             end_request()
             mark_fixed_completed(phase)
@@ -386,7 +438,7 @@ def run_continuous_phases(environment: Environment) -> None:
         "http://127.0.0.1:8000",
     )
     
-    def pause_and_snapshot(client: httpx.Client) -> dict:
+    def pause_and_snapshot(client: httpx.Client, prefetch_phase: str) -> tuple[dict, dict | None]:
         traffic_allowed.clear()
         
         if not requests_idle.wait(timeout=30):
@@ -394,17 +446,19 @@ def run_continuous_phases(environment: Environment) -> None:
         
         response = client.post(
             "/api/experiment/wait-idle",
-            timeout=25
+            params={"prefetch_measurement": prefetch_phase},
+            timeout=25,
         )
         response.raise_for_status()
         
-        if response.json()["status"] != "idle":
+        idle = response.json()
+        if idle["status"] != "idle":
             raise RuntimeError("Backend did not become idle")
         
         response = client.get("/api/resources/stats")
         response.raise_for_status()
         
-        return response.json()
+        return response.json(), idle.get("prefetch_outcomes")
 
     try:
         with httpx.Client(
@@ -434,7 +488,7 @@ def run_continuous_phases(environment: Environment) -> None:
                 
                 gevent.sleep(warmup)
             
-            counters_before = pause_and_snapshot(client)
+            counters_before, _ = pause_and_snapshot(client, "start")
             warmup_stats = collect_locust_stats(environment)
             
             current_phase = "measurement"
@@ -465,7 +519,7 @@ def run_continuous_phases(environment: Environment) -> None:
                 
                 gevent.sleep(duration)
             
-            counters_after = pause_and_snapshot(client)
+            counters_after, prefetch_outcomes = pause_and_snapshot(client, "finish")
             measurement_stats = collect_locust_stats(environment)
             
             if warmup > 0 and warmup_stats["request_count"] == 0:
@@ -513,6 +567,9 @@ def run_continuous_phases(environment: Environment) -> None:
                 "measurement": measurement_elapsed_seconds,
             }
         }
+        
+        if prefetch_outcomes is not None:
+            result["prefetch_outcomes"] = prefetch_outcomes
         
         result_path.write_text(
             json.dumps(

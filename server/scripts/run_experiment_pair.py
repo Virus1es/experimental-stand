@@ -11,8 +11,14 @@ from datetime import datetime
 from pathlib import Path
 from statistics import mean
 from datetime import timezone
+from math import ceil
 
-from scripts.experiment_metadata import collect_environment_metadata, collect_docker_images
+from scripts.experiment_metadata import (
+    DEFAULT_TRACE_PATH,
+    collect_environment_metadata, 
+    collect_docker_images,
+    file_sha256,
+)
 from scripts.experiment_setup import ensure_experiment_services, verify_backend_trace
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
@@ -27,6 +33,15 @@ COMPOSE = [
 
 BASE_URL = "http://127.0.0.1:8000"
 
+CACHE_POLICY_MODES = ("lru-frequency", "reuse-aware-lru-frequency")
+
+RUN_MODES = {
+    "lru": ("lru", False),
+    "lru-ml": ("lru", True),
+    "lru-frequency": ("lru", True),
+    "reuse-aware-lru-frequency": ("reuse-aware-lru", True),
+}
+
 def container_path(path: Path) -> str:
     """Преобразует путь хоста в путь внутри контейнера Locust"""
     
@@ -34,25 +49,50 @@ def container_path(path: Path) -> str:
     
     return "/app/" + relative_path.as_posix()
 
-def run_compose(*args: str, environment: dict[str, str]) -> None:
+def run_compose(
+    *args: str, 
+    environment: dict[str, str],
+    local_compose: bool = False,
+) -> None:
+    command = [*COMPOSE]
+    
+    if local_compose:
+        command.extend(["-f", "compose.local.yml"])
+    
     subprocess.run(
-        [*COMPOSE, *args], 
+        [*command, *args], 
         cwd=PROJECT_DIR, 
         env=environment, 
         check=True
     )
 
-def prepare_backend(mode: str) -> None:
+def prepare_backend(
+    mode: str, 
+    *, 
+    predictor: str = "logistic", 
+    max_candidates: int = 3,
+    local_compose: bool = False,
+    source_trace: Path = DEFAULT_TRACE_PATH,
+) -> dict:
     """Создаёт чистое окружение для одного прогона"""
     
     environment = os.environ.copy()
     
-    environment["PREFETCH_ENABLED"] = (
-        "true" if mode == "lru-ml" else "false"
-    )
+    cache_policy, prefetch_enabled = RUN_MODES[mode]
+    environment["CACHE_POLICY"] = cache_policy
+    environment["PREFETCH_ENABLED"] = "true" if prefetch_enabled else "false"
+    environment["PREFETCH_TRAIN_FRACTION"] = "0.64" if mode in CACHE_POLICY_MODES else "0.8"
     environment["EXPERIMENT_CONTROL_ENABLED"] = "true"
+    environment["PREFETCH_PREDICTOR"] = predictor
+    environment["PREFETCH_MAX_CANDIDATES"] = str(max_candidates)
+    environment["PREFETCH_TRAIN_TRACE"] = source_trace.relative_to(SERVER_DIR).as_posix()
     
-    run_compose("stop", "backend", environment=environment)
+    run_compose(
+        "stop", 
+        "backend", 
+        environment=environment,
+        local_compose=local_compose
+    )
     
     run_compose(
         "exec",
@@ -62,25 +102,39 @@ def prepare_backend(mode: str) -> None:
         "-n",
         "0",
         "FLUSHDB",
-        environment=environment
+        environment=environment,
+        local_compose=local_compose
     )
+    
+    image_options = ("--no-build", "--pull", "never") if local_compose else ()
     
     run_compose(
         "up",
         "-d",
         "--no-deps",
         "--force-recreate",
+        *image_options,
         "backend",
         environment=environment,
+        local_compose=local_compose
     )
     
-    wait_until_ready(mode)
-    verify_backend_trace()
+    actual_config = wait_until_ready(
+        mode, 
+        predictor=predictor, 
+        max_candidates=max_candidates
+    )
+    verify_backend_trace(source_trace)
+    return actual_config
     
-def wait_until_ready(mode: str) -> None:
+def wait_until_ready(
+    mode: str, 
+    predictor: str = "logistic", 
+    max_candidates: int = 3
+) -> dict:
     """Ожидает готовности backend и проверяет режим"""
     
-    expect_ml = mode == "lru-ml"
+    expected_policy, expect_ml = RUN_MODES[mode]
     deadline = time.monotonic() + 90
     
     with httpx.Client(
@@ -96,12 +150,30 @@ def wait_until_ready(mode: str) -> None:
                 response = client.post("/api/experiment/wait-idle")
                 response.raise_for_status()
                 
-                actual_ml = response.json()["prefetch_enabled"]
+                mode_info = response.json()
+                actual_ml = mode_info["prefetch_enabled"]
                 
                 if actual_ml != expect_ml:
                     raise RuntimeError(
                         f"Expected ML = {expect_ml}",
                         f"got ML = {actual_ml}",
+                    )
+                
+                expected_config = (
+                    {"predictor": predictor, "max_candidates": max_candidates}
+                    if expect_ml else None
+                )
+                actual_config = mode_info["prefetch_config"]
+                
+                if actual_config != expected_config:
+                    raise RuntimeError(f"Prefetch config mismatch: expected {expected_config!r}, got {actual_config!r}")
+                
+                actual_policy = mode_info.get("cache_policy")
+                
+                if (mode in CACHE_POLICY_MODES or actual_policy is not None) and actual_policy != expected_policy:
+                    raise RuntimeError(
+                        f"Cache policy mismatch: expected {expected_policy!r}, "
+                        f"got {actual_policy!r}"
                     )
                 
                 stats_response = client.get("/api/resources/stats")
@@ -119,7 +191,10 @@ def wait_until_ready(mode: str) -> None:
                 ):
                     raise RuntimeError("Cache counters are not zero")
                 
-                return
+                return {
+                    "prefetch_config": actual_config,
+                    "cache_policy": actual_policy,
+                }
             
             except httpx.HTTPError:
                 time.sleep(0.5)
@@ -504,6 +579,36 @@ def execute_locust_workload(
             "exit_code": result.returncode,
         }
 
+def summarize_popularity_shift(observed: dict, metrics: dict) -> dict:
+    boundary = observed["shift_after_requests"]
+    request_by_period = { "before_shift": [], "after_shift": [] }
+    for observation in observed["observations"]:
+        period = (
+            "before_shift"
+            if observation["trace_request_number"] <= boundary
+            else "after_shift"
+        )
+        request_by_period[period].append(observation)
+    
+    summary = {"shift_after_requests": boundary}
+    for period, requests in request_by_period.items():
+        latencies = sorted(request["latency_ms"] for request in requests)
+        hits = sum(request["cache_outcome"] == "hit" for request in requests)
+        count = len(requests)
+        summary[period] = {
+            "requests": count,
+            "hits": hits,
+            "misses": count - hits,
+            "hit_rate": hits / count if count else None,
+            "p95_ms": latencies[ceil(0.95 * count) - 1] if count else None,
+        }
+    for outcome in ("hits", "misses"):
+        counted = summary["before_shift"][outcome] + summary["after_shift"][outcome]
+        if counted != metrics[outcome]:
+            raise RuntimeError(f"Popularity-shift {outcome} differ from backend counters")
+    
+    return summary
+
 def execute_locust_continuous(
     mode: str,
     output_dir: Path,
@@ -515,10 +620,11 @@ def execute_locust_continuous(
     measurement_requests: int | None = None,
     phase_timeout: int = 120,
     locust_runtime: str = "host",
+    source_trace: Path = DEFAULT_TRACE_PATH,
 ) -> dict:
     """Проводит прогрев и измерение в одном процессе Locust."""
     
-    expected_ml = mode == "lru-ml"
+    _, expected_ml = RUN_MODES[mode]
     
     phase_path = output_dir / f"{mode}_phases.json"
     final_path = output_dir / f"{mode}_locust_final.json"
@@ -530,6 +636,7 @@ def execute_locust_continuous(
     environment = os.environ.copy()
     
     environment.update({
+        "PREFETCH_TRAIN_TRACE": source_trace.relative_to(SERVER_DIR).as_posix(),
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
         "CACHELAB_CONTINUOUS": "true",
@@ -590,6 +697,7 @@ def execute_locust_continuous(
     
     if locust_runtime == "docker":
         container_env_names = (
+            "PREFETCH_TRAIN_TRACE",
             "CACHELAB_CONTINUOUS",
             "CACHELAB_USERS",
             "CACHELAB_WARMUP_SECONDS",
@@ -632,7 +740,7 @@ def execute_locust_continuous(
             *locust_args,
         ]
         
-        process_cwd = PROJECT_DIR
+        process_cwd = SERVER_DIR
     
     if fixed_count:
         print(
@@ -698,6 +806,10 @@ def execute_locust_continuous(
     if not trace_path.is_file():
         raise RuntimeError(f"Request trace not found: {trace_path}")
     
+    request_trace = json.loads(trace_path.read_text(encoding="utf-8"))
+    if request_trace["source_trace_file_sha256"] != file_sha256(source_trace):
+        raise RuntimeError("Locust trace differs from the selected CSV")
+    print("Locust trace SHA256: MATCHED", flush=True)
     
     warmup_stats = phases["warmup_stats"]
     measurement_stats = phases["measurement_stats"]
@@ -784,8 +896,6 @@ def execute_locust_continuous(
                 f"actual={request_count}"
             )
         
-        request_trace = json.loads(trace_path.read_text(encoding="utf-8"))
-        
         for phase_name, expected_per_user in (
             ("warmup", warmup_requests),
             ("measurement", measurement_requests)
@@ -845,6 +955,20 @@ def execute_locust_continuous(
         "phase_elapsed_seconds": phase_elapsed,
     }
     
+    prefetch_outcomes = phases.get("prefetch_outcomes")
+    if prefetch_outcomes is not None:
+        if prefetch_outcomes["loaded"] > metrics["prefetch_requests"]:
+            raise RuntimeError("More prefetch inserts than origin prefetch requests")
+        prefetch_hits = prefetch_outcomes["used"] + prefetch_outcomes["hits_from_warmup"]
+        if prefetch_hits != metrics["prefetch_hits"]:
+            raise RuntimeError("Prefetch hits do not match the measurement outcomes")
+        summary["prefetch_outcomes"] = prefetch_outcomes
+    
+    if "popularity_shift" in request_trace:
+        summary["popularity_shift"] = summarize_popularity_shift(
+            request_trace["popularity_shift"], metrics,
+        )
+    
     summary_path.write_text(
         json.dumps(
             summary,
@@ -874,8 +998,53 @@ def execute_locust_continuous(
         "results": summary,
         "exit_code": process.returncode,
     }
+
+def compact_continuous_manifest(manifest: dict, output_dir: Path) -> None:
+    """Убирает дубликаты из манифеста, сохраняя полные итоги прогона"""
+    run_file_fields = (
+        "log",
+        "summary_json",
+        "phase_result_json",
+        "final_stats_json",
+        "request_trace_json",
+    )
+    detail_fields = (
+        "mode",
+        "workload",
+        "execution",
+        "users",
+        "warmup_seconds",
+        "duration_seconds",
+        "warmup_requests_per_user",
+        "measurement_requests_per_user",
+        "termination",
+        "warmup_stats",
+        "counters_at_measurement_start",
+        "counters_at_measurement_end",
+        "phase_result_json",
+        "final_stats_json",
+        "request_trace_json",
+    )
+    base = output_dir.resolve()
+    manifest["relative_artifact_paths_base"] = "manifest_directory"
     
-    
+    for pair in manifest["pairs"]:
+        validation = pair.get("workload_validation", {})
+        validation.pop("lru_trace", None)
+        validation.pop("ml_trace", None)
+        
+        for run in pair["runs"]:
+            if Path(run["summary_json"]).is_file():
+                for field in detail_fields:
+                    run["results"].pop(field, None)
+            
+            for field in run_file_fields:
+                if field not in run:
+                    continue
+                artifact = Path(run[field])
+                if artifact.is_relative_to(base):
+                    run[field] = artifact.relative_to(base).as_posix()
+
 def find_sets(value, path="manifest"):
     """Находит множества во сложенных структурах"""
     
@@ -956,6 +1125,11 @@ def compare_request_traces(lru_path: Path, ml_path: Path) -> dict:
     
 def main() -> None:
     parser = argparse.ArgumentParser()
+    
+    parser.add_argument(
+        "--trace",
+        help="Path to a workload CSV in server/data/traces (relative to server)",
+    )
     
     parser.add_argument(
         "--config",
@@ -1039,6 +1213,30 @@ def main() -> None:
         help="Maximum duration of each phase in seconds"
     )
     
+    parser.add_argument(
+        "--prefetch-predictor",
+        choices=("logistic", "frequency"),
+        default="logistic",
+    )
+    
+    parser.add_argument(
+        "--prefetch-max-candidates",
+        type=int,
+        default=3
+    )
+    
+    parser.add_argument(
+        "--local-compose",
+        action="store_true",
+        help="Use compose.local.yml and reuse the local backend image"
+    )
+    
+    parser.add_argument(
+        "--compare-cache-policies",
+        action="store_true",
+        help="Compare LRU and reuse-aware LRU with identical frequency prefetch"
+    )
+    
     config_args, _ = parser.parse_known_args()
     
     config_path = None
@@ -1058,6 +1256,7 @@ def main() -> None:
             parser.error("Experiment configuration nust be a JSON object")
         
         allowed_keys = {
+            "trace",
             "repeats",
             "workload",
             "users",
@@ -1069,6 +1268,10 @@ def main() -> None:
             "measurement_requests",
             "phase_timeout",
             "locust_runtime",
+            "prefetch_predictor",
+            "prefetch_max_candidates",
+            "local_compose",
+            "compare_cache_policies",
         }
         
         unknown_keys = set(config) - allowed_keys
@@ -1082,6 +1285,26 @@ def main() -> None:
         parser.set_defaults(**config)
     
     args = parser.parse_args()
+    
+    source_trace = DEFAULT_TRACE_PATH
+    if args.trace is not None:
+        if not (args.local_compose and args.workload == "locust" and args.continuous):
+            parser.error("--trace requires --local-compose --workload locust --continuous")
+        source_trace = (SERVER_DIR / args.trace).resolve()
+        if (
+            not source_trace.is_relative_to(SERVER_DIR / "data" / "traces")
+            or source_trace.suffix.lower() != ".csv"
+        ):
+            parser.error("--trace must point to a CSV within server/data/traces")
+    
+    if args.local_compose and not (PROJECT_DIR / "compose.local.yml").is_file():
+        parser.error("compose.local.yml must exist in the repository root")
+    
+    if args.prefetch_predictor not in ("logistic", "frequency"):
+        parser.error("prefetch_predictor must be logistic or frequency")
+        
+    if type(args.prefetch_max_candidates) is not int or args.prefetch_max_candidates <= 0:
+        parser.error("prefetch_max_candidates must be positive integer")
     
     if args.locust_runtime == "docker":
         if not (args.workload == "locust" and args.continuous):
@@ -1119,8 +1342,21 @@ def main() -> None:
             parser.error("--measurement-requests must be positive")
     elif args.warmup_requests is not None or args.measurement_requests is not None:
         parser.error("--warmup-requests and --measurement-requests requires --fixed-count")
-        
-
+    
+    if args.compare_cache_policies:
+        if not args.local_compose:
+            parser.error("--compare-cache-policies requires --local-compose")
+        if not (args.workload == "locust" and args.continuous and args.fixed_count):
+            parser.error(
+                "--compare-cache-policies requires "
+                "--workload locust --continuous --fixed-count"
+            )
+        if args.prefetch_predictor != "frequency" or args.prefetch_max_candidates != 1:
+            parser.error(
+                "--compare-cache-policies requires "
+                "--prefetch-predictor frequency --prefetch-max-candidates 1"
+            )
+    
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     
     output_dir = SERVER_DIR / "results" / "pairs" / run_id
@@ -1187,15 +1423,22 @@ def main() -> None:
     }
     
     try:
-        ensure_experiment_services()
+        ensure_experiment_services(source_trace)
         
-        manifest["environment"] = collect_environment_metadata()
+        manifest["environment"] = collect_environment_metadata(source_trace)
+        
+        baseline_mode, candidate_mode = (
+            CACHE_POLICY_MODES
+            if args.compare_cache_policies
+            else ("lru", "lru-ml")
+        )
         
         for pair_index in range(1, args.repeats + 1):
-            if pair_index % 2 == 1:
-                order = ("lru", "lru-ml")
-            else:
-                order = ("lru-ml", "lru")
+            order = (
+                (baseline_mode, candidate_mode)
+                if pair_index % 2 == 1
+                else (candidate_mode, baseline_mode)
+            )
             
             pair_dir = output_dir / f"pair_{pair_index:02d}"
             pair_dir.mkdir()
@@ -1213,7 +1456,13 @@ def main() -> None:
             for mode in order:
                 print(f"=== Preparing {mode} ===", flush=True)
 
-                prepare_backend(mode)
+                actual_backend = prepare_backend(
+                    mode,
+                    predictor=args.prefetch_predictor,
+                    max_candidates=args.prefetch_max_candidates,
+                    local_compose=args.local_compose,
+                    source_trace=source_trace,
+                )
                 
                 docker_images = collect_docker_images()
                 
@@ -1229,6 +1478,7 @@ def main() -> None:
                         measurement_requests=args.measurement_requests,
                         phase_timeout=args.phase_timeout,
                         locust_runtime=args.locust_runtime,
+                        source_trace=source_trace,
                     )
                 elif args.workload == "locust":
                     result = execute_locust_workload(
@@ -1245,6 +1495,7 @@ def main() -> None:
                     )
                 
                 result["docker_images"] = docker_images
+                result.update(actual_backend)
                 
                 pair["runs"].append(result)
             
@@ -1253,8 +1504,8 @@ def main() -> None:
                 for run in pair["runs"]
             }
             
-            lru = by_mode["lru"]
-            ml = by_mode["lru-ml"]
+            lru = by_mode[baseline_mode]
+            ml = by_mode[candidate_mode]
             
             if args.workload == "locust" and args.continuous:
                 validation = compare_request_traces(
@@ -1271,6 +1522,9 @@ def main() -> None:
                     
                     for mismatch in validation["mismatches"]:
                         print(f"  - {mismatch}", flush=True)
+                    
+                    if args.compare_cache_policies:
+                        raise RuntimeError("Cache policy workloads did not match")
             
             lru_p95 = lru["latency_ms"]["p95"]
             ml_p95 = ml["latency_ms"]["p95"]
@@ -1284,7 +1538,9 @@ def main() -> None:
                 "ml_p95_ms": ml_p95,
                 "p95_reduction_pct": reduction_pct,
                 "hit_rate_change_pp": hit_rate_change_pp,
-                "origin_requests_delta": ml["metrics"]["origin_requests"] - lru["metrics"]["origin_requests"]
+                "origin_requests_delta": ml["metrics"]["origin_requests"] - lru["metrics"]["origin_requests"],
+                "baseline_mode": baseline_mode,
+                "candidate_mode": candidate_mode,
             }
             
             print(
@@ -1347,6 +1603,9 @@ def main() -> None:
         manifest["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
         
         manifest_path = output_dir / "manifest.json"
+        
+        if args.workload == "locust" and args.continuous:
+            compact_continuous_manifest(manifest, output_dir)
         
         find_sets(manifest)
         

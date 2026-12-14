@@ -1,0 +1,10 @@
+services:
+  backend:
+    volumes:
+      - ./server/app:/app/app:ro
+      - ./server/data:/app/data:ro
+      - ./server/results/calibration:/app/results/calibration:ro
+    
+    environment:
+      CACHE_POLICY: ${CACHE_POLICY:-lru}
+      PREFETCH_TRAIN_FRACTION: ${PREFETCH_TRAIN_FRACTION:-0.8}

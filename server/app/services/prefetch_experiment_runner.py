@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Protocol 
 
 from app.models.access import ResourseAccess
@@ -15,7 +15,8 @@ from app.models.prefetch_experiment import (
 from app.services.cache_service import CacheService
 from app.services.prefetch_service import PrefetchService
 from app.services.prefetch_result_validator import validate_prefetch_result
-
+from app.services.reuse_observations import CacheInsertion
+from app.services.reuse_estimator import ReuseEstimator
 
 class NextResourcePredictor(Protocol):
     """Интерфейс модели для нового экспериментального runner."""
@@ -37,6 +38,9 @@ class PrefetchExperimentRunner:
         predictor: NextResourcePredictor,
         probability_threshold: float = 0.2,
         max_prefetch: int = 3,
+        *,
+        on_cache_insertion: Callable[[CacheInsertion], None] | None = None,
+        reuse_estimator: ReuseEstimator | None = None,
     ) -> PrefetchExpermintResult:
         if not train_trace:
             raise ValueError("Training trace cannot be empty")
@@ -55,6 +59,7 @@ class PrefetchExperimentRunner:
         cache = CacheService(
             strategy=config.strategy,
             capacity=config.capacity,
+            reuse_estimator=reuse_estimator,
         )
         
         history = [
@@ -112,12 +117,32 @@ class PrefetchExperimentRunner:
             prefetch_wasted_evictions += len(evicted)
             pending_prefetches.difference_update(evicted)
         
+        def record_insertion(
+            resource_id: str,
+            request_index: int,
+            *,
+            prefetched: bool,
+        ) -> None:
+            if on_cache_insertion is not None:
+                on_cache_insertion(
+                    CacheInsertion(
+                        resource_id=resource_id,
+                        after_request_index=request_index,
+                        prefetched=prefetched,
+                    )
+                )
+        
         def account_loaded_prefetch(resource_id: str) -> None:
             """Учитывает новую предзагрузку и вызванные ею вытеснения."""
             pending_prefetches.add(resource_id)
             account_evictions()
+            record_insertion(
+                resource_id,
+                request_index,
+                prefetched=True
+            )
         
-        for access in test_trace:
+        for request_index, access in enumerate(test_trace):
             resource_id = access.resource_id
             known_sizes[resource_id] = access.size_bytes
             
@@ -147,6 +172,12 @@ class PrefetchExperimentRunner:
                 cache.put(
                     key=resource_id,
                     value=resource_id
+                )
+                
+                record_insertion(
+                    resource_id,
+                    request_index,
+                    prefetched=False
                 )
                 
                 account_evictions()

@@ -47,11 +47,12 @@ services:
       ORIGIN_URL: http://origin:8001
       PREFETCH_ENABLED: ${PREFETCH_ENABLED:-false}
       EXPERIMENT_CONTROL_ENABLED: ${EXPERIMENT_CONTROL_ENABLED:-false}
-      PREFETCH_TRAIN_TRACE: data/traces/web_workload.csv
+      PREFETCH_TRAIN_TRACE: ${PREFETCH_TRAIN_TRACE:-data/traces/web_workload.csv}
+      PREFETCH_PREDICTOR: ${PREFETCH_PREDICTOR:-logistic}
+      PREFETCH_MAX_CANDIDATES: ${PREFETCH_MAX_CANDIDATES:-3}
 
     ports:
       - "127.0.0.1:8000:8000"
-
     
     depends_on:
       redis:
@@ -87,3 +88,27 @@ services:
     
     cpus: 2.0
     mem_limit: 1g
+  
+  prometheus:
+    image: prom/prometheus:latest
+    profiles:
+      - monitoring
+    ports:
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+  grafana:
+    image: grafana/grafana:latest
+    profiles:
+      - monitoring
+    ports:
+      - "127.0.0.1:3002:3000"
+    volumes:
+      - ./grafana/provisioning/datasources/prometheus.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - grafana_data:/var/lib/grafana
+
+volumes:
+  prometheus_data:
+  grafana_data:

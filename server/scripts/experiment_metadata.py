@@ -10,6 +10,7 @@ from pathlib import Path
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 PROJECT_DIR = SERVER_DIR.parent
+DEFAULT_TRACE_PATH = SERVER_DIR / "data/traces/web_workload.csv"
 
 COMPOSE = [
     "docker",
@@ -61,14 +62,12 @@ def file_sha256(path: Path) -> str | None:
             
     return digest.hexdigest()
 
-def collect_environment_metadata() -> dict:
+def collect_environment_metadata(trace_path: Path = DEFAULT_TRACE_PATH) -> dict:
     """Собирает сведения о коде, машине и входной трассе"""
     
     git_status = command_output("git", "status", "--porcelain")
     
-    trace_path = SERVER_DIR / "data/traces/web_workload.csv"
-    
-    metadata_path = SERVER_DIR / "data/traces/web_workload.metadata.json"
+    metadata_path = trace_path.with_suffix(".metadata.json")
     
     trace_metadata = {}
     
@@ -104,7 +103,7 @@ def collect_environment_metadata() -> dict:
             "redis_client": package_version("redis"),
         },
         "trace": {
-            "path": "data/traces/web_workload.csv",
+            "path": trace_path.relative_to(SERVER_DIR).as_posix(),
             "file_sha256": file_sha256(trace_path),
             "canonical_sha256": trace_metadata.get("sha256"),
             "request_count": trace_metadata.get("request_count"),

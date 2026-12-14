@@ -4,7 +4,7 @@ import asyncio
 import httpx
 
 from app.services.http_cache_controller import HttpCacheController
-
+from app.services.reuse_estimator import ReuseEstimator, ReuseObservation
 
 class FakeRedis:
     def __init__(self):
@@ -54,6 +54,9 @@ def test_http_cache_miss_then_hit():
 
             first = await controller.get_resource(42)
             second = await controller.get_resource(42)
+            
+            assert controller.origin_demand_bytes == len(redis.data["resource:42"])
+            assert controller.origin_prefetch_bytes == 0
 
             assert first == second
 
@@ -290,6 +293,9 @@ def test_concurrent_prefetch_loads_resource_once():
                     for _ in range(5)
                 )
             )
+            
+            assert controller.origin_demand_bytes == 0
+            assert controller.origin_prefetch_bytes == len(redis.data["resource:42"])
 
             # Только одна предзагрузка должна
             # действительно сохранить объект.
@@ -314,5 +320,41 @@ def test_concurrent_prefetch_loads_resource_once():
 
             assert controller.hits == 1
             assert controller.prefetch_hits == 1
+
+    asyncio.run(scenario())
+
+def test_http_cache_reuse_policy_evicts_prefetched_resource():
+    async def scenario():
+        redis = FakeRedis()
+        origin_calls: list[int] = []
+        estimator = ReuseEstimator().fit([
+            ReuseObservation(prefetched=False, reused=True),
+            ReuseObservation(prefetched=True, reused=False),
+        ])
+
+        sample = httpx.Response(
+            200,
+            json={"resource_id": 1, "payload": "x" * 20},
+        )
+
+        async with create_origin(origin_calls) as origin:
+            controller = HttpCacheController(
+                redis_client=redis,
+                origin_client=origin,
+                capacity_bytes=2 * len(sample.content),
+                origin_url="http://origin:8001",
+                reuse_estimator=estimator,
+            )
+
+            await controller.get_resource(1)
+            assert await controller.prefetch_resource(2) is True
+            await controller.get_resource(3)
+
+            assert set(redis.data) == {"resource:1", "resource:3"}
+
+            await controller.get_resource(1)
+
+            assert controller.hits == 1
+            assert origin_calls == [1, 2, 3]
 
     asyncio.run(scenario())

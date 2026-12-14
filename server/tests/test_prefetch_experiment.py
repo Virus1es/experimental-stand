@@ -1,11 +1,12 @@
 from collections.abc import Sequence
+
 from app.models.access import ResourseAccess
 from app.models.experiment import ExperimentConfig
 from app.models.prediction import ResourcePrediction
 from app.services.experiment_runner import ExperimentRunner
-from app.services.prefetch_experiment_runner import (
-    PrefetchExperimentRunner,
-)
+from app.services.prefetch_experiment_runner import PrefetchExperimentRunner
+from app.services.reuse_observations import CacheInsertion
+from app.services.reuse_estimator import ReuseEstimator, ReuseObservation
 
 
 def make_trace(
@@ -290,4 +291,46 @@ def test_evicted_prefetch_can_be_loaded_again_in_next_batch():
     )
     
     assert accounted_prefetch == result.prefetch.prefetch_count
-     
+
+def test_records_demand_and_prefetch_insertions():
+    insertions: list[CacheInsertion] = []
+
+    PrefetchExperimentRunner().run(
+        train_trace=make_trace(["A", "B", "A", "B"]),
+        test_trace=make_trace(["A", "B", "A"]),
+        config=ExperimentConfig("lru", 2),
+        predictor=FixedPredictor("B"),
+        on_cache_insertion=insertions.append,
+    )
+
+    assert insertions == [
+        CacheInsertion("A", after_request_index=0, prefetched=False),
+        CacheInsertion("B", after_request_index=0, prefetched=True),
+    ]
+
+def test_reuse_aware_runner_preserves_demand_object_over_prefetch():
+    train = make_trace(["A", "B", "C", "A"])
+    trace = make_trace(["A", "C", "A"])
+    estimator = ReuseEstimator().fit([
+        ReuseObservation(prefetched=False, reused=True),
+        ReuseObservation(prefetched=True, reused=False),
+    ])
+    runner = PrefetchExperimentRunner()
+
+    baseline = runner.run(
+        train_trace=train,
+        test_trace=trace,
+        config=ExperimentConfig("lru", 2),
+        predictor=ScriptedPredictor([["B"]]),
+    )
+    reuse_aware = runner.run(
+        train_trace=train,
+        test_trace=trace,
+        config=ExperimentConfig("reuse-aware-lru", 2),
+        predictor=ScriptedPredictor([["B"]]),
+        reuse_estimator=estimator,
+    )
+
+    assert baseline.experiment.hits == 0
+    assert reuse_aware.experiment.hits == 1
+    assert reuse_aware.prefetch.prefetch_wasted_evictions == 1

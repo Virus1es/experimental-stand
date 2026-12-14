@@ -19,6 +19,8 @@ def test_wait_idle_with_prefetch():
 
     executor = FakeExecutor()
     app.state.prefetch_executor = executor
+    app.state.prefetch_config = {"predictor": "frequency", "max_candidates": 1}
+    app.state.cache_policy = "reuse-aware-lru"
 
     with TestClient(app) as client:
         response = client.post(
@@ -29,6 +31,8 @@ def test_wait_idle_with_prefetch():
     assert response.json() == {
         "status": "idle",
         "prefetch_enabled": True,
+        "prefetch_config": {"predictor": "frequency", "max_candidates": 1},
+        "cache_policy": "reuse-aware-lru",
     }
 
     assert executor.wait_calls == 1
@@ -39,6 +43,7 @@ def test_wait_idle_without_prefetch():
     app.include_router(router)
 
     app.state.prefetch_executor = None
+    app.state.cache_policy = "lru"
 
     with TestClient(app) as client:
         response = client.post(
@@ -49,4 +54,6 @@ def test_wait_idle_without_prefetch():
     assert response.json() == {
         "status": "idle",
         "prefetch_enabled": False,
+        "prefetch_config": None,
+        "cache_policy": "lru",
     }
